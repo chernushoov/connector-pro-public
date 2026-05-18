@@ -1,0 +1,966 @@
+// ═══════════════════════════════════════════════════════════════
+// CONNECTOR 2036 — DATABASE SCHEMA v2.0
+// AI-Native Gig Economy Platform
+// System distributes people, time, and money with ML intelligence.
+// ═══════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ═══════════════════════════════════════════════════════════════
+// СПРАВОЧНИКИ (Reference Data)
+// ═══════════════════════════════════════════════════════════════
+
+// ─── CATEGORIES (Категории услуг) ────────────────────────────────
+
+model Category {
+  id          String   @id @default(cuid())
+  code        String   @unique  // 'plumbing', 'electrical', etc.
+  nameRu      String
+  nameHe      String
+  nameEn      String
+  nameAr      String?
+  icon        String?
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  // Pricing defaults
+  basePrice       Float    @default(150)  // ILS
+  minPrice        Float    @default(100)
+  maxPrice        Float    @default(1000)
+
+  // Relations
+  subcategories   Subcategory[]
+  workerSkills    WorkerSkill[]
+  jobs            Job[]
+
+  // ML: Keywords for NLP classification
+  keywords        Json     @default("[]")  // ["сантехник", "אינסטלטור", "plumber"]
+
+  @@index([isActive, sortOrder])
+}
+
+model Subcategory {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  nameRu      String
+  nameHe      String
+  nameEn      String
+  nameAr      String?
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+
+  // Pricing
+  basePrice       Float?   // Override category price
+  estimatedHours  Float    @default(1)
+
+  // Relations
+  categoryId      String
+  category        Category @relation(fields: [categoryId], references: [id])
+  workerSkills    WorkerSkill[]
+  jobs            Job[]
+
+  // ML: Keywords for NLP
+  keywords        Json     @default("[]")
+
+  @@index([categoryId, isActive])
+}
+
+// ─── GEOGRAPHY (Города и районы Израиля) ─────────────────────────
+
+model City {
+  id          String   @id @default(cuid())
+  code        String   @unique  // 'tel_aviv', 'jerusalem', etc.
+  nameRu      String
+  nameHe      String
+  nameEn      String
+  nameAr      String?
+
+  // Geo
+  lat         Float
+  lng         Float
+
+  // Pricing modifier (Tel Aviv = 1.1, periphery = 0.9)
+  priceModifier   Float    @default(1.0)
+
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+
+  // Relations
+  districts       District[]
+  workerCities    WorkerCity[]
+  employerCity    Employer[]
+
+  @@index([isActive, sortOrder])
+}
+
+model District {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  nameRu      String
+  nameHe      String
+  nameEn      String
+  nameAr      String?
+
+  // Geo bounds (optional)
+  lat         Float?
+  lng         Float?
+
+  // Relations
+  cityId      String
+  city        City     @relation(fields: [cityId], references: [id])
+  workerDistricts WorkerDistrict[]
+
+  @@index([cityId])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// WORKERS (Исполнители)
+// ═══════════════════════════════════════════════════════════════
+
+model Worker {
+  id        String   @id @default(cuid())
+
+  // ─── Profile ───────────────────────────────────────────────
+  phone       String   @unique
+  firstName   String?
+  lastName    String?
+  name        String   // Full name (legacy + computed)
+  email       String?
+  language    Language @default(RU)
+  avatar      String?
+
+  // ─── Status ────────────────────────────────────────────────
+  status      WorkerStatus @default(IDLE)
+  isOnline    Boolean      @default(false)
+  lastSeenAt  DateTime?
+
+  // ─── Legacy fields (kept for compatibility) ────────────────
+  skills      String[]     // Legacy: will migrate to WorkerSkill
+  city        String       // Legacy: will migrate to WorkerCity
+
+  // ─── Documents ─────────────────────────────────────────────
+  documentsVerified   Boolean  @default(false)
+  licenseType         String?
+  licenseNumber       String?
+  licenseExpiry       DateTime?
+  hasInsurance        Boolean  @default(false)
+  insuranceAmount     Float?
+  canIssueInvoice     Boolean  @default(false)
+  osekType            OsekType?
+
+  // ─── Availability (JSON for flexibility) ───────────────────
+  // WeekSchedule: { sunday: { available: true, from: "08:00", to: "18:00" }, ... }
+  schedule            Json     @default("{}")
+  acceptsUrgent       Boolean  @default(true)
+  currentLoad         Int      @default(0)  // Active tasks today
+
+  // ─── Preferences ───────────────────────────────────────────
+  minOrderValue       Float    @default(0)
+  maxDistance         Int      @default(30)  // km
+  worksWithPrivate    Boolean  @default(true)
+  worksWithBusiness   Boolean  @default(true)
+  worksWithContractors Boolean @default(false)
+  worksWithEnterprise Boolean  @default(false)
+  acceptsDelayedPayment Boolean @default(false)
+  maxPaymentDelay     Int      @default(0)   // days
+  requiresAdvance     Boolean  @default(false)
+  advancePercent      Int?
+
+  // ─── Current Location (for matching) ───────────────────────
+  currentLat          Float?
+  currentLng          Float?
+  locationUpdatedAt   DateTime?
+
+  // ─── Shadow Profile (invisible, system-controlled) ─────────
+  reliabilityScore      Float     @default(70)
+  latencyScore          Float     @default(70)
+  silenceRatio          Float     @default(0)
+  conflictHistoryScore  Float     @default(100)
+  paymentFrictionScore  Float     @default(80)
+  trustTier             TrustTier @default(BRONZE)
+
+  // Aggregated trust score (0-100)
+  trustScore            Float     @default(70)
+
+  // ─── Stats (cached, updated async) ─────────────────────────
+  // WorkerStats JSON: { total: StatsBlock, byCategory: {}, byClientType: {}, last30Days: {}, last90Days: {} }
+  stats                 Json      @default("{}")
+  statsUpdatedAt        DateTime?
+
+  // ─── Stripe Connect ────────────────────────────────────────
+  stripeAccountId   String?
+  stripeOnboarded   Boolean @default(false)
+
+  // ─── Timestamps ────────────────────────────────────────────
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // ─── Relations ─────────────────────────────────────────────
+  workerSkills    WorkerSkill[]
+  workerCities    WorkerCity[]
+  workerDistricts WorkerDistrict[]
+  matches         Match[]
+  penalties       Penalty[]    @relation("WorkerPenalties")
+  auditEvents     AuditEvent[] @relation("WorkerAudits")
+  documents       Document[]
+  reviews         Review[]     @relation("WorkerReviews")
+
+  @@index([city])
+  @@index([trustTier])
+  @@index([status])
+  @@index([isOnline])
+  @@index([trustScore])
+}
+
+// ─── Worker Skills (Many-to-Many) ────────────────────────────────
+
+model WorkerSkill {
+  id          String   @id @default(cuid())
+
+  workerId    String
+  worker      Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id])
+
+  subcategoryId String?
+  subcategory   Subcategory? @relation(fields: [subcategoryId], references: [id])
+
+  // Experience in this skill
+  yearsExperience Int      @default(0)
+  isVerified      Boolean  @default(false)
+
+  createdAt   DateTime @default(now())
+
+  @@unique([workerId, categoryId, subcategoryId])
+  @@index([workerId])
+  @@index([categoryId])
+}
+
+// ─── Worker Geography (Many-to-Many) ─────────────────────────────
+
+model WorkerCity {
+  id        String   @id @default(cuid())
+
+  workerId  String
+  worker    Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  cityId    String
+  city      City     @relation(fields: [cityId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@unique([workerId, cityId])
+  @@index([workerId])
+  @@index([cityId])
+}
+
+model WorkerDistrict {
+  id          String   @id @default(cuid())
+
+  workerId    String
+  worker      Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  districtId  String
+  district    District @relation(fields: [districtId], references: [id])
+
+  createdAt   DateTime @default(now())
+
+  @@unique([workerId, districtId])
+  @@index([workerId])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// EMPLOYERS / CLIENTS (Заказчики)
+// ═══════════════════════════════════════════════════════════════
+
+model Employer {
+  id            String   @id @default(cuid())
+
+  // ─── Profile ───────────────────────────────────────────────
+  phone         String   @unique
+  name          String?  // Contact person name
+  email         String?
+  language      Language @default(RU)
+
+  // ─── Client Type (NEW: критично для matching) ──────────────
+  clientType    ClientType @default(PRIVATE)
+
+  // ─── Company Info (legacy field kept) ──────────────────────
+  companyName   String
+  contactPhone  String?
+
+  // ─── Business Details (for business/enterprise) ────────────
+  businessType      String?   // 'restaurant', 'hotel', 'construction', etc.
+  osekNumber        String?   // עוסק מורשה
+  companyNumber     String?   // ח.פ.
+  needsInvoice      Boolean   @default(false)
+  numProperties     Int?      // For landlords/management
+  paymentTerms      PaymentTerms @default(IMMEDIATE)
+
+  // ─── Requirements (for enterprise clients) ─────────────────
+  requiresLicense       Boolean  @default(false)
+  requiresInsurance     Boolean  @default(false)
+  minInsuranceAmount    Float?
+  requiresInvoice       Boolean  @default(false)
+
+  // ─── Default Location ──────────────────────────────────────
+  defaultCityId     String?
+  defaultCity       City?    @relation(fields: [defaultCityId], references: [id])
+  defaultAddress    String?
+  defaultLat        Float?
+  defaultLng        Float?
+
+  // ─── Shadow Profile ────────────────────────────────────────
+  reliabilityScore      Float     @default(80)
+  latencyScore          Float     @default(75)
+  silenceRatio          Float     @default(0)
+  conflictHistoryScore  Float     @default(100)
+  paymentFrictionScore  Float     @default(80)
+  trustTier             TrustTier @default(SILVER)
+  trustScore            Float     @default(80)
+
+  // ─── Stats (cached) ────────────────────────────────────────
+  // ClientStats JSON
+  stats                 Json      @default("{}")
+  statsUpdatedAt        DateTime?
+
+  // ─── Billing ───────────────────────────────────────────────
+  billingStatus     BillingStatus @default(ACTIVE)
+  stripeCustomerId  String?
+  stripeAccountId   String?
+
+  // ─── Verification ──────────────────────────────────────────
+  verified          Boolean  @default(false)
+  verifiedAt        DateTime?
+
+  // ─── Timestamps ────────────────────────────────────────────
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // ─── Relations ─────────────────────────────────────────────
+  jobs        Job[]
+  matches     Match[]      @relation("EmployerMatches")
+  penalties   Penalty[]    @relation("EmployerPenalties")
+  auditEvents AuditEvent[] @relation("EmployerAudits")
+
+  @@index([billingStatus])
+  @@index([clientType])
+  @@index([trustScore])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// JOBS / TASKS (Задачи)
+// ═══════════════════════════════════════════════════════════════
+
+model Job {
+  id           String   @id @default(cuid())
+
+  // ─── Request (raw input from client) ───────────────────────
+  rawText          String?      // Original text request (for NLP)
+  voiceInput       Boolean      @default(false)
+  photos           String[]     @default([])
+
+  // ─── Legacy fields (kept for compatibility) ────────────────
+  title            String
+  description      String?
+
+  // ─── Parsed by NLP Engine ──────────────────────────────────
+  categoryId       String?
+  category         Category?    @relation(fields: [categoryId], references: [id])
+  subcategoryId    String?
+  subcategory      Subcategory? @relation(fields: [subcategoryId], references: [id])
+
+  categoryConfidence    Float?   // 0-1
+  subcategoryConfidence Float?
+
+  problemType      ProblemType  @default(REPAIR)
+  urgency          UrgencyLevel @default(MEDIUM)
+  urgencyScore     Float        @default(0.5)  // 0-1
+
+  // Scale info
+  quantity         Int          @default(1)
+  unit             String       @default("unit")
+  scale            TaskScale    @default(SMALL)
+  estimatedHours   Float?
+  isProject        Boolean      @default(false)
+
+  specialRequirements String[]  @default([])
+
+  // NLP confidence
+  parseConfidence  Float        @default(1.0)
+  needsClarification Boolean    @default(false)
+
+  // ─── Location ──────────────────────────────────────────────
+  locationLat      Float
+  locationLng      Float
+  address          String
+  cityCode         String?
+  districtCode     String?
+
+  // ─── Schedule ──────────────────────────────────────────────
+  startAt          DateTime
+  endAt            DateTime
+  preferredTimeSlot TimeSlot?
+  flexibility      Flexibility  @default(FLEXIBLE)
+
+  // ─── Pricing (calculated by Pricer Engine) ─────────────────
+  payRate          Float        // Base rate per hour in ILS (legacy)
+  currency         String       @default("ILS")
+
+  // New pricing model
+  basePrice        Float?
+  priceModifiers   Json         @default("[]")  // PriceModifier[]
+  finalPrice       Float?
+  serviceFee       Float?
+  totalPrice       Float?
+
+  // ─── Matching (calculated by Matcher Engine) ───────────────
+  // MatchRequirements JSON
+  matchRequirements    Json     @default("{}")
+  // MatchCandidate[] JSON
+  matchCandidates      Json     @default("[]")
+  recommendedWorkerId  String?
+  matchedAt            DateTime?
+
+  // ─── Requirements (legacy) ─────────────────────────────────
+  requirements     String[]
+
+  // ─── State ─────────────────────────────────────────────────
+  state            JobState     @default(DRAFT)
+
+  // ─── Timestamps ────────────────────────────────────────────
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  // ─── Relations ─────────────────────────────────────────────
+  employerId   String
+  employer     Employer @relation(fields: [employerId], references: [id])
+  matches      Match[]
+  escrows      Escrow[]
+
+  @@index([state])
+  @@index([employerId])
+  @@index([startAt])
+  @@index([categoryId])
+  @@index([urgency])
+  @@index([cityCode])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MATCHES (Core FSM entity)
+// ═══════════════════════════════════════════════════════════════
+
+model Match {
+  id             String     @id @default(cuid())
+  state          MatchState @default(CANDIDATE)
+  reservedUntil  DateTime?
+  lockExpiresAt  DateTime?
+  settledAt      DateTime?
+
+  // ─── Matching Scores ───────────────────────────────────────
+  matchScore     Float?     // 0-100, from Matcher Engine
+  predictScore   Float?     // 0-1, probability of success
+
+  // Match factors JSON: MatchFactor[]
+  matchFactors   Json       @default("[]")
+
+  // Warnings from Risk Engine
+  warnings       String[]   @default([])
+
+  // ─── Pricing ───────────────────────────────────────────────
+  estimatedPrice Float?     // Price estimate at match creation
+  agreedPrice    Float?     // Final agreed price
+  actualPrice    Float?     // Actual paid amount
+
+  // ─── Duration ──────────────────────────────────────────────
+  estimatedDuration Float?  // Hours estimated
+  actualDuration    Float?  // Hours actual
+
+  // ─── Feedback (after completion) ───────────────────────────
+  clientRating      Int?       // 1-5 stars
+  workerRating      Int?       // 1-5 stars
+  clientReview      String?
+  workerReview      String?
+  hadDispute        Boolean    @default(false)
+  clientWouldRepeat Boolean    @default(false)
+
+  // ─── Timestamps ────────────────────────────────────────────
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  // ─── Relations ─────────────────────────────────────────────
+  jobId          String
+  job            Job      @relation(fields: [jobId], references: [id])
+  workerId       String
+  worker         Worker   @relation(fields: [workerId], references: [id])
+  employerId     String
+  employer       Employer @relation("EmployerMatches", fields: [employerId], references: [id])
+
+  escrow         Escrow?
+  verification   Verification?
+  auditEvents    AuditEvent[]
+  penalties      Penalty[]
+
+  @@unique([jobId, workerId])
+  @@index([state])
+  @@index([workerId, state])
+  @@index([employerId, state])
+  @@index([reservedUntil])
+  @@index([lockExpiresAt])
+  @@index([matchScore])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// ESCROW (Платежи)
+// ═══════════════════════════════════════════════════════════════
+
+model Escrow {
+  id          String      @id @default(cuid())
+  amount      Float
+  currency    String      @default("ILS")
+  state       EscrowState @default(NOT_FUNDED)
+  holdReason  String?
+  fundedAt    DateTime?
+  releasedAt  DateTime?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Stripe
+  stripePaymentIntentId String?
+  stripeTransferId      String?
+
+  // Relations
+  jobId       String
+  job         Job    @relation(fields: [jobId], references: [id])
+  matchId     String @unique
+  match       Match  @relation(fields: [matchId], references: [id])
+
+  @@index([state])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// VERIFICATION (Проверка выполнения)
+// ═══════════════════════════════════════════════════════════════
+
+model Verification {
+  id          String            @id @default(cuid())
+  state       VerificationState @default(NONE)
+  deadline    DateTime?
+  completedAt DateTime?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  // Signals stored as JSON
+  signals     Json              @default("[]")
+
+  // Relations
+  matchId     String @unique
+  match       Match  @relation(fields: [matchId], references: [id])
+
+  @@index([state])
+  @@index([deadline])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// ML EVENTS (для обучения моделей)
+// ═══════════════════════════════════════════════════════════════
+
+model MLEvent {
+  id          String   @id @default(cuid())
+  timestamp   DateTime @default(now())
+
+  eventType   MLEventType
+
+  // Context
+  taskId      String?
+  workerId    String?
+  clientId    String?
+  matchId     String?
+
+  // Payload
+  data        Json     @default("{}")
+
+  // Extracted features for ML (numerical)
+  features    Json     @default("{}")
+
+  // Labels (for supervised learning, filled after outcome)
+  labels      Json?
+
+  @@index([eventType])
+  @@index([timestamp])
+  @@index([taskId])
+  @@index([workerId])
+  @@index([matchId])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// EXISTING MODELS (unchanged or minor updates)
+// ═══════════════════════════════════════════════════════════════
+
+model Penalty {
+  id          String      @id @default(cuid())
+  subjectType SubjectType
+  type        PenaltyType
+  weight      Int
+  reason      String
+  expiresAt   DateTime
+  createdAt   DateTime    @default(now())
+
+  workerId    String?
+  worker      Worker?  @relation("WorkerPenalties", fields: [workerId], references: [id])
+  employerId  String?
+  employer    Employer? @relation("EmployerPenalties", fields: [employerId], references: [id])
+  matchId     String?
+  match       Match?   @relation(fields: [matchId], references: [id])
+
+  @@index([workerId, expiresAt])
+  @@index([employerId, expiresAt])
+  @@index([expiresAt])
+}
+
+model AuditEvent {
+  id          String   @id @default(cuid())
+  timestamp   DateTime @default(now())
+  actor       ActorType
+  entityType  String
+  entityId    String
+  eventType   String
+  payload     Json     @default("{}")
+
+  matchId     String?
+  match       Match?   @relation(fields: [matchId], references: [id])
+  workerId    String?
+  worker      Worker?  @relation("WorkerAudits", fields: [workerId], references: [id])
+  employerId  String?
+  employer    Employer? @relation("EmployerAudits", fields: [employerId], references: [id])
+
+  @@index([matchId])
+  @@index([workerId])
+  @@index([employerId])
+  @@index([entityType, entityId])
+  @@index([eventType])
+  @@index([timestamp])
+}
+
+model Notification {
+  id            String           @id @default(cuid())
+  recipientType SubjectType
+  recipientId   String
+  tone          NotificationTone
+  message       String
+  matchId       String?
+  readAt        DateTime?
+  createdAt     DateTime         @default(now())
+
+  @@index([recipientId, readAt])
+  @@index([recipientId, createdAt])
+}
+
+model SystemTimer {
+  id          String   @id @default(cuid())
+  matchId     String
+  timerType   String
+  expiresAt   DateTime
+  fired       Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@index([expiresAt, fired])
+  @@index([matchId])
+}
+
+model AuthSession {
+  id          String   @id @default(cuid())
+  phone       String
+  code        String?
+  verified    Boolean  @default(false)
+  userId      String?
+  userType    SubjectType?
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  @@index([phone, code])
+  @@index([expiresAt])
+}
+
+model DeviceToken {
+  id          String      @id @default(cuid())
+  userId      String
+  userType    SubjectType
+  token       String      @unique
+  platform    String
+  active      Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([userId, userType, active])
+}
+
+model Review {
+  id            String      @id @default(cuid())
+  authorId      String
+  authorType    SubjectType
+  authorName    String
+  targetId      String
+  targetType    SubjectType
+  rating        Int
+  comment       String?
+  matchId       String?
+  shiftTitle    String?
+  createdAt     DateTime    @default(now())
+
+  // New: relation to worker for stats
+  workerId      String?
+  worker        Worker?     @relation("WorkerReviews", fields: [workerId], references: [id])
+
+  @@index([targetId, targetType])
+  @@index([authorId, authorType])
+  @@index([matchId])
+  @@index([workerId])
+}
+
+model Document {
+  id                 String             @id @default(cuid())
+  workerId           String
+  type               DocumentType
+  fileUrl            String?
+  verificationStatus VerificationStatus @default(PENDING)
+  verifiedAt         DateTime?
+  rejectionReason    String?
+  uploadedAt         DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  worker             Worker             @relation(fields: [workerId], references: [id])
+
+  @@unique([workerId, type])
+  @@index([workerId])
+  @@index([verificationStatus])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// ENUMS
+// ═══════════════════════════════════════════════════════════════
+
+// ─── NEW ENUMS ───────────────────────────────────────────────────
+
+enum Language {
+  RU
+  HE
+  EN
+  AR
+}
+
+enum ClientType {
+  PRIVATE      // Частное лицо
+  LANDLORD     // Владелец недвижимости (2-10 объектов)
+  CONTRACTOR   // Кабланим
+  BUSINESS     // Малый бизнес
+  MANAGEMENT   // Управляющая компания
+  ENTERPRISE   // Крупная компания
+}
+
+enum PaymentTerms {
+  IMMEDIATE    // Сразу
+  NET15        // 15 дней
+  NET30        // 30 дней
+  NET60        // 60 дней
+}
+
+enum OsekType {
+  EXEMPT       // Освобождённый
+  AUTHORIZED   // Уполномоченный
+  COMPANY      // Компания
+}
+
+enum ProblemType {
+  REPAIR       // Ремонт
+  INSTALLATION // Установка
+  REPLACEMENT  // Замена
+  MAINTENANCE  // Обслуживание
+  DIAGNOSIS    // Диагностика
+  CONSULTATION // Консультация
+}
+
+enum UrgencyLevel {
+  CRITICAL     // Прямо сейчас
+  HIGH         // Сегодня
+  MEDIUM       // На этой неделе
+  LOW          // Гибко
+  SCHEDULED    // Конкретная дата
+}
+
+enum TaskScale {
+  SMALL        // 1-2 единицы
+  MEDIUM       // 3-5 единиц
+  LARGE        // 6-20 единиц
+  PROJECT      // 20+ (проект)
+}
+
+enum TimeSlot {
+  MORNING      // 08:00-12:00
+  AFTERNOON    // 12:00-17:00
+  EVENING      // 17:00-21:00
+  NIGHT        // 21:00-08:00
+}
+
+enum Flexibility {
+  EXACT        // Точное время
+  FLEXIBLE     // Гибко
+  ASAP         // Как можно скорее
+}
+
+enum MLEventType {
+  // Task lifecycle
+  TASK_CREATED
+  TASK_PARSED
+  TASK_CLARIFICATION_ASKED
+  TASK_CLARIFICATION_ANSWERED
+  TASK_MATCHING_STARTED
+  TASK_MATCHING_COMPLETED
+  TASK_WORKER_OFFERED
+  TASK_WORKER_ACCEPTED
+  TASK_WORKER_REJECTED
+  TASK_WORKER_TIMEOUT
+  TASK_STARTED
+  TASK_COMPLETED
+  TASK_CONFIRMED
+  TASK_DISPUTED
+  TASK_CANCELLED
+
+  // Payment
+  PAYMENT_INITIATED
+  PAYMENT_COMPLETED
+  PAYMENT_FAILED
+  PAYMENT_REFUNDED
+
+  // Review
+  REVIEW_SUBMITTED
+
+  // User actions
+  USER_VIEWED_ALTERNATIVES
+  USER_SELECTED_ALTERNATIVE
+  USER_CONTACTED_SUPPORT
+
+  // NLP
+  NLP_CATEGORY_CORRECTED
+  NLP_PARSE_FEEDBACK
+
+  // ML Training
+  MATCH_OUTCOME
+  RISK_ASSESSMENT
+  PRICE_FEEDBACK
+}
+
+// ─── EXISTING ENUMS ──────────────────────────────────────────────
+
+enum WorkerStatus {
+  IDLE
+  RESERVED
+  ACTIVE
+  SUSPENDED
+}
+
+enum BillingStatus {
+  ACTIVE
+  SUSPENDED
+  BLOCKED
+}
+
+enum TrustTier {
+  BRONZE
+  SILVER
+  GOLD
+  PLATINUM
+}
+
+enum MatchState {
+  CANDIDATE
+  OBSERVED
+  RESERVED
+  LOCKED
+  ACTIVE
+  VERIFIED
+  SETTLED
+  ARCHIVED
+  FAILED
+}
+
+enum JobState {
+  DRAFT
+  OPEN
+  RESERVING
+  LOCKED
+  IN_PROGRESS
+  AWAITING_VERIFICATION
+  PAID_OUT
+  CLOSED
+}
+
+enum EscrowState {
+  NOT_FUNDED
+  FUNDED
+  HOLD
+  RELEASABLE
+  RELEASED
+  DISPUTED
+  REFUNDED
+}
+
+enum VerificationState {
+  NONE
+  PENDING
+  PARTIAL
+  CONFIRMED
+  REJECTED
+}
+
+enum PenaltyType {
+  SILENCE_AUTO_DECLINE
+  MANUAL_CANCEL
+  LATE_RESPONSE
+  NO_SHOW
+  EMPLOYER_UNFUNDED_LOCK
+  VERIFICATION_FAILED
+  DISPUTE_LOST
+}
+
+enum SubjectType {
+  WORKER
+  EMPLOYER
+}
+
+enum ActorType {
+  SYSTEM
+  WORKER
+  EMPLOYER
+}
+
+enum NotificationTone {
+  ORDER
+  WARNING
+  CONSEQUENCE
+  CONFIRM
+}
+
+enum DocumentType {
+  PASSPORT
+  WORK_PERMIT
+  DRIVER_LICENSE
+  CERTIFICATE
+  INSURANCE
+  LICENSE
+  OTHER
+}
+
+enum VerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}

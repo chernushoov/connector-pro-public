@@ -1,0 +1,22 @@
+# Netlify build config — version-controlled deploy settings
+# Without this, Netlify uses dashboard defaults and DEMO_MODE never reaches Edge middleware
+
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  # DEMO_MODE bypass for middleware (see src/middleware.ts:175)
+  # Both names are checked because Edge runtime sometimes only sees NEXT_PUBLIC_*
+  DEMO_MODE = "1"
+  NEXT_PUBLIC_DEMO_MODE = "1"
+  # JWT_SECRET still required even in demo mode (middleware constructs the key)
+  # Set a deploy-only stub; real secret should override via Netlify UI for prod
+  JWT_SECRET = "demo-mode-stub-not-for-production"
+  # Site URL for absolute OG/Twitter image resolution
+  NEXT_PUBLIC_SITE_URL = "https://connector-web-test.netlify.app"
+  # Skip Husky/postinstall hooks in CI
+  HUSKY = "0"
+
+[[plugins]]
+  package = "@netlify/plugin-nextjs"
